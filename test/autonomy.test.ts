@@ -111,6 +111,17 @@ test("a routine stuck behind a copy no host can run for 30+ minutes notifies the
   expect(sent.length).toBe(2);
 });
 
+test("a routine skipped behind the same copy journals once, not once per interval", () => {
+  const st: Record<string, string> = {};
+  expect(A.newSkip(st, "pr-review", "T-0100")).toBe(true);
+  expect(A.newSkip(st, "pr-review", "T-0100")).toBe(false);
+  expect(A.newSkip(st, "pr-review", "T-0100")).toBe(false);
+  expect(A.newSkip(st, "pr-review", "T-0101")).toBe(true); // a different blocking copy is news again
+  expect(A.newSkip(st, "triage-inbound", "T-0100")).toBe(true); // per routine
+  expect(st["pr-review#skip"]).toBe("T-0101");
+  expect(st["triage-inbound#skip"]).toBe("T-0100");
+});
+
 test("read-only routines skip approval at onboarding; others and followups stay gated", () => {
   expect(A.needsApproval(cfg, "routine:uptime-watch")).toBe(false);
   expect(A.needsApproval(cfg, "routine:pr-review")).toBe(true);

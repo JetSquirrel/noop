@@ -29,7 +29,7 @@ import { addFollowUp, followUpTarget, reopenTask, type BrainOut, ClaudeModel, sy
 import { runTool } from "../cloud/src/tools";
 import { cloudDeploy, startCloudBridge } from "./cloud";
 import { adoptCloudUrl, readHubToml } from "./sync";
-import { judgeAccuracy, level, needsApproval, noteStuckRoutine, proposeBatch, resolveProposals, routineQueued, supersedeProposed } from "./autonomy";
+import { judgeAccuracy, level, needsApproval, newSkip, noteStuckRoutine, proposeBatch, resolveProposals, routineQueued, supersedeProposed } from "./autonomy";
 import { diagnose, serviceInstalled, switchPrimary } from "./diagnose";
 import { kbCli, kbConfig, searchKb } from "./kb";
 import { STUDY_MODES, type StudyMode, parseStudyCommand, studyPlace, studyTask } from "./study";
@@ -102,7 +102,7 @@ function runRoutines(cfg: Cfg, host: string, primary: boolean) {
     const queued = routineQueued(r.name, pin); // a copy queued or running → this run is redundant
     if (queued) {
       state[r.name] = new Date().toISOString();
-      journal(host, `⏰ routine \`${r.name}\` skipped: ${queued} still queued/running`);
+      if (newSkip(state, r.name, queued)) journal(host, `⏰ routine \`${r.name}\` skipped: ${queued} still queued/running`);
       noteStuckRoutine(cfg, r.name, queued, state);
       continue;
     }

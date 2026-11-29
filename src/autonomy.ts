@@ -52,6 +52,15 @@ export function noteStuckRoutine(cfg: Cfg, name: string, id: string, state: Reco
   void notify(`例行任务 ${name} 已经 ${mins} 分钟没有新的一轮：上一次的 ${id} 在等一台满足 ${m.requires} 的在线主机，之后每轮都被跳过。`, cfg, { kind: "notice", ref: id });
 }
 
+/** A routine skipped behind the same queued copy journals its skip once, not once per interval:
+ *  a copy parked for weeks (no host satisfies its `requires`) would otherwise bury the journal in identical lines. */
+export function newSkip(state: Record<string, string>, name: string, queued: string): boolean {
+  const key = `${name}#skip`;
+  if (state[key] === queued) return false;
+  state[key] = queued;
+  return true;
+}
+
 /** A newer run of a routine replaces its older unapproved copies: move them to rejected with a note. */
 export function supersedeProposed(name: string, newId: string, host?: string): string[] {
   const out: string[] = [];
