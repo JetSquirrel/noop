@@ -203,6 +203,20 @@ function cleanupSteps(cfg: Cfg, busyRepos: Set<string>): Step[] {
 }
 
 let lastCleanup = 0;
+const lowDisk: DiskNews = { journalAt: 0, alertAt: 0, alertFreeGB: Infinity };
+
+/** A cleanup that freed nothing and left the disk still low is the same news on every 30-min cycle:
+ *  journal it once a day, and alert the owner once a day unless the disk got ~10GB worse since the last
+ *  alert (alertIfAllExhausted dedups account alerts the same way). Free space recovering, or a cleanup
+ *  that freed something, is always news. */
+export type DiskNews = { journalAt: number; alertAt: number; alertFreeGB: number };
+export function diskNews(st: DiskNews, now: number, stillLow: boolean, freed: number, freeGB: number): { journal: boolean; alert: boolean } {
+  const journal = freed > 1e8 || !stillLow || now - st.journalAt > 86400_000;
+  if (journal) st.journalAt = now;
+  const alert = stillLow && (now - st.alertAt > 86400_000 || freeGB <= st.alertFreeGB - 10);
+  if (alert) { st.alertAt = now; st.alertFreeGB = freeGB; }
+  return { journal, alert };
+}
 
 /** Runs tiered cleanup until disk is back above target. Returns a human summary or null if nothing needed. */
 export async function ensureDisk(cfg: Cfg, host: string, busyRepos: Set<string>, alert: (t: string) => Promise<unknown>) {
@@ -221,7 +235,8 @@ export async function ensureDisk(cfg: Cfg, host: string, busyRepos: Set<string>,
     if (!low(s)) break;
   }
   const msg = `🧹 disk cleanup freed ${gb(total)}GB → ${s.diskFreeGB}GB free (${lines.join("; ") || "nothing big"})`;
-  journal(host, msg);
-  if (low(s)) await alert(L(`⚠️ ${host} is still low on disk: ${s.diskFreeGB}GB free (${s.diskFreePct}%) after automatic cleanup freed ${gb(total)}GB. Needs your attention.`, `⚠️ ${host} 磁盘仍不足：剩余 ${s.diskFreeGB}GB（${s.diskFreePct}%），自动清理已尽力（${gb(total)}GB）。需要你处理。`));
+  const news = diskNews(lowDisk, Date.now(), low(s), total, s.diskFreeGB);
+  if (news.journal) journal(host, msg);
+  if (news.alert) await alert(L(`⚠️ ${host} is still low on disk: ${s.diskFreeGB}GB free (${s.diskFreePct}%) after automatic cleanup freed ${gb(total)}GB. Needs your attention.`, `⚠️ ${host} 磁盘仍不足：剩余 ${s.diskFreeGB}GB（${s.diskFreePct}%），自动清理已尽力（${gb(total)}GB）。需要你处理。`));
   return msg;
 }
