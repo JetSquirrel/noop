@@ -531,8 +531,8 @@ const surfaceEdge = () => colors.line;
 /**
  * The chat as a floating pane on the window's glass (macOS, wide): inset from the window's top, right and bottom
  * edges (and its left with the sidebar folded) as far as the sidebar's header is from the top, with corners nested in the window's. Its fill is
- * none: the card is a pane of Liquid Glass of its own, the window's glass showing through; a faint hairline rim marks
- * its edge.
+ * none: the card is a pane of clear Liquid Glass, so the window's material (the desktop blurred through it) shows
+ * through as it does under the sidebar; a faint hairline rim marks its edge.
  */
 const paneGlass = (): ViewStyle => {
   const glass = platform.os === "macos";
@@ -544,7 +544,7 @@ const paneGlass = (): ViewStyle => {
     borderRadius: 12, borderTopLeftRadius: 12, borderBottomLeftRadius: 12, borderTopRightRadius: 12, borderBottomRightRadius: 12,
     borderWidth: 1, borderLeftWidth: 1, borderColor: rim, borderLeftColor: rim,
     // Windows and Linux draw no glass: the card is the app's background on the window's sidebar color
-    ...(glass ? { backgroundColor: "transparent", glassEffect: "regular" } : { backgroundColor: colors.background }),
+    ...(glass ? { backgroundColor: "transparent", glassEffect: "clear" } : { backgroundColor: colors.background }),
     boxShadow: glass ? undefined : isDark()
       ? "0 1px 3px rgba(0, 0, 0, 0.2)"
       : "0 1px 3px rgba(0, 0, 0, 0.05)",
@@ -6564,7 +6564,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   /** The width beside the navigation sidebar: the page's room. */
   const chatRoom = () => windowSize().width - (wide() && sidebarOpen() ? size.sidebar : 0);
   /**
-   * macOS, wide: the chat floats as a pane of Liquid Glass inset from the window's edges, on the window's glass (the
+   * macOS, wide: the chat floats as a pane of clear Liquid Glass inset from the window's edges, on the window's glass (the
    * sidebar material), with no fill of its own, a faint hairline rim drawing its edge, and no shadow (a shadow under a
    * see-through pane is a mask the window server redraws on every frame of a resize).
    */
