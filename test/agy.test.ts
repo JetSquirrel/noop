@@ -6,7 +6,7 @@ import {
   agyError, agyInitModel, agyMessages, agyResult, agySettingsJson, agyTextDelta, agyToolStep, agyUserMessage,
 } from "../src/agy-output";
 import { agyDenied, toAgyDenyRule } from "../src/gates";
-import { cliCommand, runAgent } from "../src/runner";
+import { cliCommand, parseResult, runAgent } from "../src/runner";
 import { accountEnv, classify } from "../src/accounts";
 import { AGENT_CLIS, HOME_DIR, P, cliName } from "../src/core";
 
@@ -143,6 +143,14 @@ test("agy failures: a region refusal is a network block, a missing sign-in is au
   expect(classify("Error: No valid authentication found (none). Starting login...")).toBe("auth");
   expect(classify("AGY_ACCOUNT=\"work\" matches no signed-in account")).toBe("auth");
   expect(classify("ERROR: quota exhausted, try again in 2h")).toBe("quota");
+  const quotaOut =
+    'ERROR: Individual quota reached. Resets in 2h6m7s.\n' +
+    '[exit 3] error: Individual quota reached. Resets in 2h6m7s.\n' +
+    'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h6m7s.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true}';
+  // AGY_ERROR's bare JSON has a "status" field; parseResult must not mistake it for an agent result,
+  // or cli.ts skips classify() and kills the task instead of parking the account on cooldown.
+  expect(parseResult(quotaOut).status).toBe("failed");
+  expect(classify(quotaOut)).toBe("quota");
 });
 
 test("agy command: stream-json stdin/stdout, session-only --settings with hard gates, model from config", () => {
