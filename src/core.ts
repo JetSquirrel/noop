@@ -372,7 +372,12 @@ export function chooseCli(meta: Record<string, string>, cfg: Cfg): string | null
 }
 
 // ------------------------------------------------------------------ fleet presence (heartbeats)
+/** A coordinator can keep scheduling and judging without claiming any work. */
+export const workerDisabled = (cfg: Cfg): boolean =>
+  (cfg.host?.max_parallel ?? 1) <= 0;
+
 export type HostBeat = { host: string; caps: string[]; seen: string; busy: number; version: string; stats?: any;
+  /** True when this host has disabled task execution; older heartbeats omit it. */ worker_disabled?: boolean;
   /** The noop code this host runs: its commit and that commit's page. */ rev?: string; rev_url?: string;
   /** Its private IPv4 address on the local network; absent when none can be found. */ lan?: string;
   /** How this host is doing with the owner's latest "update every machine". */ update?: UpdateState;
@@ -454,7 +459,7 @@ export function heartbeat(cfg: Cfg, busy: number, stats?: unknown) {
   const host = hostName(cfg);
   const f = P("fleet", "hosts", `${host}.json`);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", stats, ...runningRev(), lan: lanAddress(), update: updateState(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
+  writeFileSync(f, JSON.stringify({ host, caps: hostCaps(cfg), seen: new Date(Date.now() + sync.clockSkewMs()).toISOString().replace(/\.\d+Z$/, "Z"), busy, version: "1", worker_disabled: workerDisabled(cfg) || undefined, stats, ...runningRev(), lan: lanAddress(), update: updateState(), activity: agentActivity.size ? Object.fromEntries(agentActivity) : undefined, accounts } satisfies HostBeat, null, 2));
 }
 
 /** Caps of every machine that has ever written a heartbeat. Offline hosts stay listed, so a routine pinned to a
@@ -468,6 +473,12 @@ export function onlineHosts(cfg: Cfg): HostBeat[] {
   const staleMs = Math.max(cfg.fleet?.offline_after_minutes ?? 0, OFFLINE_AFTER_MINUTES) * 60_000;
   return list(P("fleet", "hosts"), /\.json$/).map((p) => JSON.parse(readFileSync(p, "utf8")) as HostBeat)
     .filter((h) => Date.now() - Date.parse(h.seen) < staleMs);
+}
+
+/** Online hosts with task execution enabled. Use the local config even if our last heartbeat is stale. */
+export function onlineWorkers(cfg: Cfg): HostBeat[] {
+  const local = hostName(cfg);
+  return onlineHosts(cfg).filter((h) => h.host === local ? !workerDisabled(cfg) : !h.worker_disabled);
 }
 
 const reqList = (s?: string) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);

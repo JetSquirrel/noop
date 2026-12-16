@@ -8,7 +8,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "
 import { parseArgs } from "node:util";
 import {
   type Cfg, type HostBeat, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
-  list, loadConfig, locked, newTask, now, onlineHosts, optText, pickTask, exclusiveRunning, pull, readDoc, remember, writeDoc,
+  list, loadConfig, locked, matches, newTask, now, onlineHosts, onlineWorkers, optText, pickTask, exclusiveRunning, pull, readDoc, remember, workerDisabled, writeDoc,
 } from "./core";
 import { amendDecision, closeDecision, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
@@ -594,37 +594,32 @@ export function reapStale(cfg: Cfg, host: string, ownOnly = false) {
   }
 }
 
-/** Tasks whose hard requirements no online host satisfies: note once, never block the queue.
- *  A pin the planner added (host:X, listed in `soft_pins`) is a preference once X has been offline for a while: if an
- *  online host meets every other requirement, it becomes `prefer`. A pin the task was created with stays (src/pins.ts). */
+/** Note queued tasks with no eligible online worker. After the grace period, relax only planner-added host pins
+ *  and only if a worker can meet the task's remaining requirements. */
 function noteUnservable(cfg: Cfg, host: string) {
-  const hosts = onlineHosts(cfg);
+  const workers = onlineWorkers(cfg);
   const graceMs = (cfg.fleet?.host_pin_wait_minutes ?? 20) * 60_000;
   for (const p of list(P("tasks", "inbox"), /^T-.*\.md$/)) {
     const { meta, body } = readDoc(p);
-    const reqs = (meta.requires ?? "").split(",").map((x) => x.trim()).filter(Boolean);
     const pins = relaxablePins(meta);
-    if (!pins.length || hosts.some((h) => reqs.every((r) => capOk(r, h.caps)))) continue;
-    const rest = reqs.filter((r) => !pins.includes(r));
-    const since = Date.parse(meta.parked ?? meta.created ?? "") || Date.now();
-    if (Date.now() - since < graceMs || !hosts.some((h) => rest.every((r) => capOk(r, h.caps)))) continue;
-    const prefer = [...new Set([...(meta.prefer ?? "").split(","), ...pins].map((x) => x.trim()).filter(Boolean))].join(",");
-    writeDoc(p, { ...meta, requires: rest.join(",") || undefined, prefer, soft_pins: undefined, parked: undefined }, body);
-    journal(host, L(`🔀 ${meta.id} ${pins.join("+")} offline for over ${Math.round(graceMs / 60_000)} minutes, moved to another online machine`, `🔀 ${meta.id} ${pins.join("+")} 离线超过 ${Math.round(graceMs / 60_000)} 分钟，改由其他在线机器执行`));
-  }
-  for (const p of list(P("tasks", "inbox"), /^T-.*\.md$/)) {
-    const { meta, body } = readDoc(p);
-    const reqs = (meta.requires ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-    if (!reqs.length || meta.parked) continue;
-    if (!hosts.some((h) => reqs.every((r) => capOk(r, h.caps)))) {
-      writeDoc(p, { ...meta, parked: now() }, body);
-      journal(host, `🅿️ ${meta.id} parked until a host with ${reqs.join("+")} comes online`);
+    if (workers.some((h) => matches(meta, h.caps))) {
+      if (meta.parked) writeDoc(p, { ...meta, parked: undefined }, body);
+      continue;
     }
-  }
-  for (const p of list(P("tasks", "inbox"), /^T-.*\.md$/)) { // unpark when capable host returns
-    const { meta, body } = readDoc(p);
-    const reqs = (meta.requires ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-    if (meta.parked && hosts.some((h) => reqs.every((r) => capOk(r, h.caps)))) writeDoc(p, { ...meta, parked: undefined }, body);
+    if (pins.length) {
+      const since = Date.parse(meta.parked ?? meta.created ?? "") || Date.now();
+      const requires = (meta.requires ?? "").split(",").map((r) => r.trim()).filter((r) => r && !pins.includes(r)).join(",");
+      if (Date.now() - since >= graceMs && workers.some((h) => matches({ ...meta, requires }, h.caps))) {
+        writeDoc(p, { ...meta, requires: requires || undefined, prefer: meta.prefer || pins.join(","), soft_pins: undefined, parked: undefined }, body);
+        journal(host, L(`🔀 ${meta.id} no eligible worker at ${pins.join("+")} after ${Math.round(graceMs / 60_000)} minutes, relaxed planner pin`, `🔀 ${meta.id} 等待 ${Math.round(graceMs / 60_000)} 分钟后 ${pins.join("+")} 仍无法执行，解除规划软钉`));
+        continue;
+      }
+    }
+    const req = [meta.host !== "any" ? meta.host : "", meta.requires].filter(Boolean).join("+");
+    if (req && !meta.parked) {
+      writeDoc(p, { ...meta, parked: now() }, body);
+      journal(host, `🅿️ ${meta.id} parked until a worker can satisfy ${req}`);
+    }
   }
 }
 
@@ -1025,10 +1020,10 @@ export async function tick(cfg: Cfg, background = false) {
   const jobs: Promise<void>[] = [];
   const tried = new Set<string>();
   const queued = queuedNow;
-  const workerDisabled = (cfg.host?.max_parallel ?? 1) <= 0;
+  const coordinatorOnly = workerDisabled(cfg);
   let stall = ""; // why this tick started nothing, for the journal below
   for (;;) {
-    if (draining || workerDisabled) break; // stopping or coordinator-only host: start nothing new
+    if (draining || coordinatorOnly) break; // stopping or coordinator-only host: start nothing new
     const s = sample(cfg);
     const max = allowedParallel(s, cfg, running);
     if (running >= max) { stall = `${L("resources", "资源")}: ${running} running, ${max} allowed (mem free ${s.memFreePct}%, disk ${s.diskFreeGB}GB, load ${s.load1}/${s.cores})`; break; }
@@ -1099,11 +1094,9 @@ const nap = (ms: number) => Promise.race([Bun.sleep(ms), new Promise<void>((r) =
 async function planNow(cfg: Cfg, host: string) {
   const todo = list(P("tasks", "inbox"), /^T-.*\.md$/).map((p) => ({ p, ...readDoc(p) })).filter((t) => !t.meta.planned).slice(0, 12);
   if (!todo.length) return;
-  const online = onlineHosts(cfg);
-  const hosts = online.map((h) => `- ${h.host}: ${h.caps.join(",")}`).join("\n");
-  // CLIs some machine can actually run (this host counts even before its first heartbeat lands): a hint for any other
-  // CLI would leave the task unclaimable
-  const clis = fleetClis([hostCaps(cfg), ...online.map((h) => h.caps)]);
+  const workers = onlineWorkers(cfg);
+  const hosts = workers.map((h) => `- ${h.host}: ${h.caps.join(",")}`).join("\n");
+  const clis = fleetClis([...workers.map((h) => h.caps), ...(!workerDisabled(cfg) ? [hostCaps(cfg)] : [])]);
   // the owner's per-member CLI policy (Settings → Members → clis.agents): the planner suggests, it may not override it
   const fixed = new Map<string, string[]>();
   for (const t of todo) {
@@ -1124,8 +1117,8 @@ ${fixed.size ? `\nAgent CLI (the owner's setting — not yours to change):\n${[.
 
 ${channelPrompt()}
 
-Online hosts:
-${hosts || "(unknown)"}
+Online hosts that can run tasks:
+${hosts || "(none reported)"}
 
 Tasks:
 ${todo.map((t) => `- ${t.meta.id} [agent ${t.meta.agent}${t.meta.requires ? `, already requires ${t.meta.requires}` : ""}]: ${t.meta.title} — ${t.body.slice(0, 500).replace(/\s+/g, " ")}`).join("\n")}
@@ -1135,18 +1128,25 @@ Reply with exactly one fenced json block: {"<task id>": {"requires": "", "cli": 
   if (!r || typeof r !== "object") return; // planner unavailable: tasks run unplanned after plan_wait_minutes
   await locked(async () => {
     await _pull();
+    const currentWorkers = onlineWorkers(cfg);
     for (const t of todo) {
       const v = r[t.meta.id];
       if (!v || !existsSync(t.p)) continue;
-      const req = normalizeRequires([t.meta.requires ?? "", String(v.requires ?? "")].join(","));
-      const pinned = t.meta.cli && t.meta.cli !== "auto";
-      const per = fixed.get(t.meta.agent || "lead");
+      const { meta, body } = readDoc(t.p);
+      if (meta.planned) continue;
+      let req = normalizeRequires([meta.requires ?? "", String(v.requires ?? "")].join(","));
+      let soft = plannerPins(meta.requires, req);
+      // A physical host named by the planner must be able to claim the whole task.
+      if (soft.length && !currentWorkers.some((h) => matches({ ...meta, requires: req }, h.caps))) {
+        req = req.split(",").filter((r) => !soft.includes(r)).join(",");
+        soft = [];
+      }
+      const per = fixed.get(meta.agent || "lead");
       const hint = v.cli === "codex" || v.cli === "claude" ? v.cli : "";
-      const channelSlugs = taskChannels(t.meta, v.channels);
-      const soft = plannerPins(t.meta.requires, req);
-      writeDoc(t.p, { ...readDoc(t.p).meta, channels: channelSlugs, requires: req, ...(soft.length ? { soft_pins: soft.join(",") } : {}),
-        ...cliHintPatch(t.meta, per, v.cli, clis),
-        ...(v.difficulty === "hard" ? { difficulty: "hard" } : {}), planned: now() }, t.body);
+      const channelSlugs = taskChannels(meta, v.channels);
+      writeDoc(t.p, { ...meta, channels: channelSlugs, requires: req, ...(soft.length ? { soft_pins: soft.join(",") } : {}),
+        ...cliHintPatch(meta, per, v.cli, clis),
+        ...(v.difficulty === "hard" ? { difficulty: "hard" } : {}), planned: now() }, body);
       // what will actually run — plus the planner's raw answer when the owner's policy overruled it, so it stays traceable
       const run = allowedClis(readDoc(t.p).meta, cfg);
       journal(host, `🧭 ${t.meta.id} planned: ${req || "any host"} · ${run.join(" → ")}${hint && hint !== run[0] ? ` (planner said ${hint})` : ""}`);
