@@ -3930,10 +3930,31 @@ function createSettings(hub: Hub) {
     const current = pending.reduce((state, item) => merge(state, item.patch), confirmed.current);
     view.set(settingsShown({ ...confirmed, current }));
   }
+  let loading = false;
   const load = () => {
+    if (loading) return;
+    loading = true;
     error.set("");
     const started = revision;
-    hub.settings().then((v) => { if (started === revision && !saving()) { confirmed = v; refresh(); } }, (e) => { if (started === revision && !saving()) error.set(String(e?.message ?? e)); });
+    hub.settings()
+      .then((v) => {
+        if (started === revision && !saving()) {
+          const prev = confirmed;
+          confirmed = v;
+          try {
+            refresh();
+          } catch (e) {
+            confirmed = prev;
+            throw e;
+          }
+        }
+      })
+      .catch((e) => {
+        if (started === revision && !saving()) error.set(String((e as { message?: unknown })?.message ?? e));
+      })
+      .finally(() => {
+        loading = false;
+      });
   };
   async function save(patch: Record<string, unknown>) {
     revision++;
@@ -6503,7 +6524,7 @@ function Chat(props: { hub: Hub; openRef?: string | null; onConnection: () => vo
   taskLink = openTask;
   const repos = computed(() => { const m = new Map<string, string>(); for (const e of props.hub.events()) reposIn(`${e.text}\n${(e.options ?? []).join("\n")}`, m); return m; });
   knownRepos = repos;
-  taskState = (id) => { const s = props.hub.status(); return [...(s?.active ?? []), ...(s?.recent ?? [])].find((t) => t.id === id)?.state ?? (s?.active.some((t) => t.id === id) ? "active" : undefined); };
+  taskState = (id) => { const s = props.hub.status(); return [...(s?.active ?? []), ...(s?.recent ?? [])].find((t) => t.id === id)?.state ?? (s?.active?.some((t) => t.id === id) ? "active" : undefined); };
   /** A card being scrolled to (picked from the sidebar, a notification): entering the channel leaves the scroll to it. */
   let jumping: string | null = null;
   // Entering the channel (first load, back from a task or settings) shows the latest messages.

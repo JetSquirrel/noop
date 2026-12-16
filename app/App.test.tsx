@@ -3526,3 +3526,56 @@ describe("decision notification", () => {
   }
 });
 
+describe("resilience", () => {
+  test("typing a slash command deduplicates in-flight GET /api/settings requests", async () => {
+    let settingsCalls = 0;
+    const app = await open("./App.tsx", {
+      storage: STORAGE,
+      width: 1200,
+      height: 800,
+      platform: "macos",
+      clock: {},
+      network: {
+        ...hub([]),
+        [`GET ${URL}/api/settings`]: () => {
+          settingsCalls++;
+          return {
+            delay: 500,
+            body: {
+              current: {},
+              effective: { agents: [], autonomy: "onboarding", routines: [], max_parallel: 2 },
+              options: { clis: [], autonomy: [] },
+            },
+          };
+        },
+      },
+    });
+    await app.waitFor("id:composer");
+    await app.type("id:composer", "/status");
+    expect(settingsCalls).toBe(1);
+    await app.wait(600);
+    expect(settingsCalls).toBe(1);
+  });
+
+  test("handles partial /api/status without active array and malformed /api/settings without crashing", async () => {
+    const app = await open("./App.tsx", {
+      storage: STORAGE,
+      width: 1200,
+      height: 800,
+      platform: "macos",
+      network: {
+        ...hub([{ id: "e1", ts: ts(-1), from: "lead@mac", kind: "notice", text: "Finished T-0007", ref: "T-0007" }]),
+        [`GET ${URL}/api/status`]: () => ({
+          body: { tasks: { proposed: 0, inbox: 0, active: 0, blocked: 0, failed: 0, done: 1 }, decisions: [], recent: [], hosts: [] },
+        }),
+        [`GET ${URL}/api/settings`]: () => ({ body: { ok: true } }),
+      },
+    });
+    await app.waitFor("id:composer");
+    await app.type("id:composer", "/status");
+    await app.wait(100);
+    expect(app.shows("id:composer")).toBe(true);
+  });
+});
+
+
