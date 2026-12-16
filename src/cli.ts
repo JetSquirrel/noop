@@ -8,14 +8,14 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync, mkdirSync } from "
 import { parseArgs } from "node:util";
 import {
   type Cfg, type HostBeat, P, ROOT, _commitPush, _pull, agentName, asText, chooseCli, claim, commitPush, guardMemory, heartbeat, hostCaps, hostName, journal,
-  list, loadConfig, locked, newTask, now, onlineHosts, pickTask, exclusiveRunning, pull, readDoc, remember, writeDoc,
+  list, loadConfig, locked, newTask, now, onlineHosts, optText, pickTask, exclusiveRunning, pull, readDoc, remember, writeDoc,
 } from "./core";
 import { amendDecision, closeDecision, IGNORE, ignoreDecision, openDecision, overrideJudge, ownerPickedMenu, recentJudgeIds, routeDecision } from "./decisions";
 import { notify, openDecisionIds, pollReplies } from "./notify";
 import { type Brief, briefFor } from "./briefing";
 import { RUN_LIMIT, STALLED, type Result, agentProcs, ask, buildPrompt, parseResult, quickAsk, runAgent, runLimits } from "./runner";
 import { maybeCompactMemory, writeRules } from "./rules";
-import { backoffMinutes, CHECKED_FALLBACK_MIN, HOLD_MAX_HOURS, holdForVerification, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, waitMeta } from "./waits";
+import { backoffMinutes, CHECKED_FALLBACK_MIN, HOLD_MAX_HOURS, holdForVerification, isNoChangeRoutine, MAX_WAKES, sameWaitAgain, tooManyWakes, VERIFY_CAP, waitMeta } from "./waits";
 import { allowedParallel, budget, canRunHeavy, ensureDisk, pressureOf, sample } from "./resources";
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
@@ -365,7 +365,7 @@ async function processTask(path: string, cfg: Cfg, host: string) {
   // a rerun of the same task (woken from waiting, requeued) re-emits the followup it already spawned: reuse the open one
   const openKids = openFollowups(meta.id);
   for (const f of followupsOf(res, depth > maxDepth ? 0 : 8)) {
-    const twin = sameFollowup(openKids, f.agent ?? agent, asText(f.requires));
+    const twin = sameFollowup(openKids, { ...f, agent: f.agent ?? agent });
     if (twin) {
       writeFileSync(twin.path, readFileSync(twin.path, "utf8") + `\n\n## Re-requested by ${meta.id} (${now()})\n${f.title}\n${f.body ?? ""}\n`);
       children.push(twin.id);
@@ -462,21 +462,43 @@ export function recordRunLimit(meta: Record<string, string>): number {
 }
 
 /** Followups of `parent` that are still open (spawned by an earlier run of the same task). */
-export function openFollowups(parent: string): { id: string; path: string; agent: string; requires: string }[] {
+export function openFollowups(parent: string) {
   return ["proposed", "inbox", "active", "waiting", "blocked"].flatMap((d) => list(P("tasks", d))).flatMap((path) => {
-    const m = readDoc(path).meta;
-    return m.source === `followup:${parent}` ? [{ id: m.id ?? basename(path, ".md"), path, agent: m.agent ?? "", requires: m.requires ?? "" }] : [];
+    const { meta: m, body } = readDoc(path);
+    if (m.source !== `followup:${parent}`) return [];
+    return [{
+      id: m.id ?? basename(path, ".md"), path, agent: m.agent ?? "", requires: m.requires ?? "",
+      host: m.host ?? "", title: m.title ?? "", repo: m.repo ?? "", body,
+    }];
   });
 }
 
-/** An open followup for the same agent and the same machine requirement is the same job asked again
- * (T-13646: T-H0135/T-H0139 were one iOS check spawned by two runs of T-13564 under different titles). */
-export const sameFollowup = <T extends { agent: string; requires: string }>(open: T[], agent: string, requires: string): T | undefined => {
-  // compare the machine part as newTask stores it: aliases normalised, the repo's cli:* tags it appends ignored
-  const norm = (r: string) => normalizeRequires(r).split(",").map((c) => c.trim()).filter((c) => c && !c.startsWith("cli:")).sort().join(",");
-  // only device/host checks: two different code followups for the same agent with no requirement are not the same job
-  if (!norm(requires)) return undefined;
-  return open.find((o) => o.agent === agent && norm(o.requires) === norm(requires));
+type FollowupScope = { agent: string; title: string; requires?: string; host?: string; repo?: string; body?: string };
+
+/** Reuse an open device check when a rerun asks the same agent to verify on the same device. */
+export const sameFollowup = <T extends FollowupScope>(open: T[], requested: FollowupScope): T | undefined => {
+  // Compare aliases as stored by newTask, ignoring the cli:* tags it appends for a repo.
+  const norm = (requires?: string) => normalizeRequires(optText(requires)).split(",")
+    .filter((cap) => cap && !cap.startsWith("cli:")).sort().join(",");
+  const field = (value?: string) => (optText(value) ?? "").replace(/\n/g, " ").trim();
+  const requirement = norm(requested.requires);
+  const host = field(requested.host) || "any";
+  if (!requirement && host === "any") return undefined;
+  const caps = requirement.split(/[,|]/);
+  const hostPinned = host !== "any" || caps.some((cap) => cap.startsWith("host:"));
+  // A host pin can route unrelated engineering work to one machine. Device checks keep their existing identity.
+  const matchScope = hostPinned && !caps.some((cap) => VERIFY_CAP.test(cap));
+  const title = field(requested.title);
+  const repo = field(requested.repo);
+  const body = (asText(requested.body) || requested.title).trimEnd();
+  return open.find((child) => {
+    if (child.agent !== requested.agent || norm(child.requires) !== requirement || (field(child.host) || "any") !== host)
+      return false;
+    if (!matchScope) return true;
+    // An open task can already have run notes or re-requests appended to its original body.
+    const originalBody = (child.body ?? "").split(/\n\n## (?:Run \d{4}-\d{2}-\d{2}T|Decision D-|Re-requested by T-|Owner follow-up)/, 1)[0]!.trimEnd();
+    return child.title === title && child.repo === repo && originalBody === body;
+  });
 };
 
 /** The followups this run may spawn: the array the result spec asks for, minus entries with no usable title.

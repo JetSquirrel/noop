@@ -283,7 +283,7 @@ export const setApprovalGate = (fn: (source: string) => boolean) => { approvalGa
 
 /** Like asText, for the option fields of a task made from model output: absent stays absent, and a list (an agent
  *  told "leave requires empty" sent `[]`) joins into the comma-separated form the card stores. */
-const optText = (v: unknown): string | undefined =>
+export const optText = (v: unknown): string | undefined =>
   v === undefined || v === null ? undefined : Array.isArray(v) ? v.map(asText).join(",") : asText(v);
 
 export function newTask(title: string, body = "", o: TaskOpts = {}): string {
